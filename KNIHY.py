@@ -24,6 +24,8 @@ from typing import Iterator, Optional, Tuple, List, Dict, Set
 import customtkinter as ctk
 from tkinter import filedialog, messagebox
 
+from scraper import DatabazeKnihScraper, clean_metadata_fields, normalize_series_index, dedup_authors
+
 try:
     from send2trash import send2trash
     SEND2TRASH_AVAILABLE = True
@@ -89,7 +91,7 @@ def run(cmd: List[str], cwd: Optional[str] = None) -> Tuple[bool, str]:
         return (process.returncode == 0, process.stdout)
     except FileNotFoundError:
         return (False, f"[ERROR] Command not found: {cmd[0]}")
-    except Exception as e:
+    except (OSError, subprocess.SubprocessError) as e:
         return (False, f"[EXEC ERROR] {e}")
 
 def is_supported(p: Path) -> bool:
@@ -193,7 +195,7 @@ def _trash(path: Path) -> None:
         try:
             send2trash(str(path))
             return
-        except Exception:
+        except OSError:
             pass
     try:
         if path.is_file():
@@ -265,8 +267,12 @@ def convert_one(input_path: Path, profile: str, scene_break: Optional[str], remo
                 raw_out.unlink(missing_ok=True)
             return (False, None, fin_msg)
         return (True, Path(fin_msg), "OK")
+    except (IOError, OSError, zipfile.BadZipFile) as e:
+        msg = f"Chyba souboru: {e}"
+        _write_error_file(input_path, msg)
+        return (False, None, msg)
     except Exception as e:
-        msg = f"Výjimka: {e}"
+        msg = f"Neočekávaná výjimka: {e}"
         _write_error_file(input_path, msg)
         return (False, None, msg)
 
@@ -311,7 +317,7 @@ def read_metadata(path: Path) -> Dict[str, str]:
 def write_metadata(path: Path, md: Dict[str, str]) -> bool:
     if not path.exists():
         return False
-    md = _clean_metadata_fields(md)
+    md = clean_metadata_fields(md)
     if not md.get("language"):
         md["language"] = "cs"
     cmd = ["ebook-meta", str(path)]
@@ -343,7 +349,7 @@ def _sanitize_filename(name: str) -> str:
 def build_filename_from_md(md: Dict[str, str]) -> Optional[str]:
     title = md.get("title", "").strip()
     series = md.get("series", "").strip()
-    sidx = _normalize_series_index(md.get("series index", ""))
+    sidx = normalize_series_index(md.get("series index", ""))
     if not title:
         return None
     parts = []
@@ -370,88 +376,6 @@ def guess_metadata_from_filename(path: Path) -> Dict[str, str]:
         result["title"] = cleaned.strip()
     return result
 
-
-def _dedup_authors(authors: str) -> str:
-    """Odstraní duplicitní autory a šumy typu „a kol."."""
-    if not authors:
-        return ""
-
-    flattened = re.sub(r"\[([^\]]+)\]", r";\1;", authors)
-    flattened = re.sub(r"[|/]+", ";", flattened)
-    flattened = re.sub(r"\s+(?:&|and|a)\s+", ";", flattened, flags=re.IGNORECASE)
-    flattened = re.sub(r"\s*a\s+kol\.?,?", ";", flattened, flags=re.IGNORECASE)
-    flattened = re.sub(r";{2,}", ";", flattened)
-
-    parts = [p.strip(" ,;") for p in flattened.split(";") if p.strip(" ,;")]
-    if len(parts) == 1 and parts[0].count(",") >= 2:
-        candidate = parts[0]
-        split_parts = [p.strip(" ,") for p in re.split(r",\s*(?=[A-ZÁČĎÉĚÍĽĹŇÓÔŘŠŤÚŮÝŽ])", candidate) if p.strip(" ,")]
-        if len(split_parts) > 1:
-            parts = split_parts
-
-    if not parts:
-        return authors.strip()
-
-    uniq: List[str] = []
-    seen: Set[str] = set()
-    filler = {"a", "a kol", "a kol.", "kol", "kol.", "kol a"}
-    for part in parts:
-        norm = re.sub(r"\s+", " ", part).strip(" ,;")
-        norm = re.sub(r"\s*,\s*", ", ", norm)
-        lower = norm.lower()
-        if re.fullmatch(r"[aA]\b", norm) or lower in filler or re.search(r"\bkol\.?\b", lower):
-            continue
-        norm = re.sub(r"\s+a\s+kol\.?$", "", norm, flags=re.IGNORECASE).strip(" ,;")
-        if not norm:
-            continue
-        key = norm.lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        uniq.append(norm)
-    return "; ".join(uniq)
-
-
-def _normalize_series_index(val: str) -> str:
-    raw = (val or "").strip()
-    if not raw:
-        return ""
-    raw = raw.replace(",", ".")
-    try:
-        num = float(raw)
-    except ValueError:
-        return ""
-    if num.is_integer():
-        return str(int(num))
-    # Omezíme délku a odstraníme zbytečné nuly.
-    text = f"{num:.3f}".rstrip("0").rstrip(".")
-    return text
-
-
-def _clean_metadata_fields(md: Dict[str, str]) -> Dict[str, str]:
-    cleaned: Dict[str, str] = {}
-    for key, val in md.items():
-        if isinstance(val, str):
-            cleaned[key] = val.strip()
-        else:
-            cleaned[key] = val
-    if cleaned.get("authors"):
-        cleaned["authors"] = _dedup_authors(cleaned["authors"])
-    if cleaned.get("isbn"):
-        cleaned["isbn"] = cleaned["isbn"].replace(" ", "").replace("-", "")
-    if cleaned.get("series"):
-        cleaned["series"] = re.sub(r"#\s*\d+", "", cleaned["series"]).strip(" -;")
-    if "series index" in cleaned:
-        normalized_idx = _normalize_series_index(cleaned.get("series index", ""))
-        if normalized_idx:
-            cleaned["series index"] = normalized_idx
-        else:
-            cleaned.pop("series index", None)
-    if not cleaned.get("series"):
-        cleaned.pop("series index", None)
-    return cleaned
-
-
 def _backfill_series_info(target: Dict[str, str], fallback: Dict[str, str]) -> Dict[str, str]:
     merged = target.copy()
     fb_idx = (fallback.get("series index") or "").strip()
@@ -463,259 +387,6 @@ def _backfill_series_info(target: Dict[str, str], fallback: Dict[str, str]) -> D
         merged["series"] = fb_series
     return merged
 
-def _find_detail_url(node) -> Optional[str]:
-    if not node:
-        return None
-    # Hledejte odkaz přímo na uzlu i vnořeně, aby se zachytily různě strukturované výsledky.
-    href = None
-    if getattr(node, "name", "") == "a" and node.get("href"):
-        href = node.get("href")
-    if not href and hasattr(node, "find"):
-        link = node.find("a", href=re.compile(r"/(book|kniha|knihy|prehled-knihy)/"))
-        if link and link.get("href"):
-            href = link.get("href")
-    if href:
-        return urllib.parse.urljoin("https://www.databazeknih.cz", href)
-    return None
-
-
-def fetch_from_databazeknih_by_isbn(isbn: str) -> Dict[str, str]:
-    if not WEBLIBS_AVAILABLE or not isbn:
-        return {}
-    try:
-        q = urllib.parse.quote_plus(isbn)
-        url = f"https://www.databazeknih.cz/search?q={q}"
-        headers = {"User-Agent": "Mozilla/5.0 (compatible; epub-studio/1.0)"}
-        resp = requests.get(url, headers=headers, timeout=WEB_TIMEOUT)
-        if resp.status_code != 200:
-            return {}
-        soup = BeautifulSoup(resp.text, "html.parser")
-        candidate = None
-        selectors = [".book-list-item", ".bok", ".book-info", ".search-result", ".book"]
-        for selector in selectors:
-            node = soup.select_one(selector)
-            if node:
-                candidate = node
-                break
-        if candidate is None:
-            detail_url = _find_detail_url(soup)
-            if detail_url:
-                return _fetch_databazeknih_detail(detail_url)
-        if candidate:
-            return _extract_from_candidate(candidate)
-        return {}
-    except (requests.RequestException, Exception):
-        return {}
-
-def fetch_databazeknih_candidates_by_title(title: str, limit: int = 12) -> List[Dict[str, str]]:
-    if not WEBLIBS_AVAILABLE or not title:
-        return []
-    try:
-        q = urllib.parse.quote_plus(title)
-        url = f"https://www.databazeknih.cz/search?q={q}"
-        headers = {"User-Agent": "Mozilla/5.0 (compatible; epub-studio/1.0)"}
-        resp = requests.get(url, headers=headers, timeout=WEB_TIMEOUT)
-        if resp.status_code != 200:
-            return []
-        soup = BeautifulSoup(resp.text, "html.parser")
-        selectors = ["p.new", ".book-list-item", ".bok", ".search-result", ".book"]
-        seen: Set[str] = set()
-        results: List[Dict[str, str]] = []
-        nodes: List = []
-        for selector in selectors:
-            nodes.extend(soup.select(selector))
-        if not nodes:
-            nodes = soup.find_all("a", href=re.compile(r"/(book|kniha|knihy|prehled-knihy)/"))
-        for node in nodes:
-            meta = _extract_from_candidate(node)
-            detail_url = _find_detail_url(node)
-            if detail_url:
-                meta.setdefault("detail_url", detail_url)
-            if not meta.get("title") and detail_url:
-                detail_data = _fetch_databazeknih_detail(detail_url)
-                for key in ("title", "authors", "series", "series index", "isbn"):
-                    if detail_data.get(key) and key not in meta:
-                        meta[key] = detail_data[key]
-            meta = _clean_metadata_fields(meta)
-            if not meta.get("title"):
-                continue
-            key = f"{meta.get('title','')}|{meta.get('authors','')}|{meta.get('detail_url','')}"
-            if key in seen:
-                continue
-            seen.add(key)
-            results.append(meta)
-            if len(results) >= limit:
-                break
-        return results
-    except (requests.RequestException, Exception):
-        return []
-
-def _fetch_databazeknih_detail(detail_url: str) -> Dict[str, str]:
-    if not WEBLIBS_AVAILABLE:
-        return {}
-    try:
-        headers = {"User-Agent": "Mozilla/5.0 (compatible; epub-studio/1.0)"}
-        resp = requests.get(detail_url, headers=headers, timeout=WEB_TIMEOUT)
-        if resp.status_code != 200:
-            return {}
-        soup = BeautifulSoup(resp.text, "html.parser")
-        def _clean_dbk_title(raw: str) -> str:
-            raw = raw or ""
-            junk = [
-                "Číst",
-                "Chci si koupit",
-                "Nedočtené",
-                "Čtenářská výzva",
-                "Vytvořit vlastní seznam",
-                "Koupit",
-                "Koupit eknihu",
-                "Antikvariát",
-            ]
-            for token in junk:
-                raw = re.sub(rf"\b{re.escape(token)}\b", " ", raw, flags=re.IGNORECASE)
-            raw = re.sub(r"\s+\|\s*Datab[aá]ze\s*knih.*$", "", raw, flags=re.IGNORECASE)
-            raw = re.sub(r"[#]{1,2}\s*\d+", " ", raw)
-            raw = re.sub(r"\s+", " ", raw).strip(" -\u2013\u2014")
-            if " - " in raw:
-                parts = [p.strip(" -") for p in raw.split(" - ") if p.strip(" -")]
-                if len(parts) >= 2:
-                    preferred = next((p for p in parts if not re.search(r"#\d", p)), parts[0])
-                    raw = preferred
-            return raw
-
-        title_candidates: List[str] = []
-        og_title = soup.find("meta", attrs={"property": "og:title"})
-        if og_title and og_title.get("content"):
-            title_candidates.append(_clean_dbk_title(og_title["content"]))
-        title_node = soup.find("h1")
-        if title_node:
-            title_candidates.append(_clean_dbk_title(title_node.get_text(" ", strip=True)))
-        title = next((t for t in title_candidates if t), "")
-        author = ""
-        author_links = soup.find_all("a", href=re.compile(r"/(autor|autori)/"))
-        if author_links:
-            authors = [a.get_text(strip=True) for a in author_links if a.get_text(strip=True)]
-            author = "; ".join(authors)
-        else:
-            match = re.search(r"Autor(?:\:)?\s*([A-ZŽŠČŘÉÚŮÓÁ][^\n\r,]{2,100})", text_full)
-            if match:
-                author = match.group(1).strip()
-        text_full = soup.get_text(" ", strip=True)
-        series = ""
-        series_index = ""
-        series_block = soup.find(class_=re.compile("orangeBoxSmall"))
-        if series_block:
-            series_link = series_block.find("a", href=re.compile(r"/serie/"))
-            if series_link and series_link.get_text(strip=True):
-                series = series_link.get_text(strip=True)
-            idx_span = series_block.find("span", string=re.compile(r"\d+\.\s*d[ií]l", re.IGNORECASE))
-            if idx_span:
-                match_idx = re.search(r"(\d+)", idx_span.get_text(strip=True))
-                if match_idx:
-                    series_index = match_idx.group(1)
-        if not series:
-            series_patterns = [
-                r"(?P<series>[^<>\n]{3,120}?)\s*série\s*<\s*(?P<idx>\d+)\.\s*díl\s*>",
-                r"(?P<series>[^<>\n]{3,120}?)\s*ser[ií]e\s*<\s*(?P<idx>\d+)\.\s*d[ií]l\s*>",
-                r"(?P<series>.+?)\s*\((?P<idx>\d+)\.\s*d[ií]l\)",
-            ]
-            for pattern in series_patterns:
-                match = re.search(pattern, text_full, flags=re.IGNORECASE)
-                if match:
-                    series = match.group("series").strip()
-                    series_index = match.group("idx").strip()
-                    break
-        if not series and not series_index:
-            series_link = soup.find("a", href=re.compile(r"/serie/"))
-            if series_link and series_link.get_text(strip=True):
-                series = series_link.get_text(strip=True)
-                ctx_nodes = [series_link.parent, series_link.find_next("span", string=re.compile(r"\d+\.\s*d[ií]l", re.IGNORECASE))]
-                for ctx in ctx_nodes:
-                    text_ctx = ctx.get_text(" ", strip=True) if hasattr(ctx, "get_text") else ""
-                    idx_match = re.search(r"(\d+)\.\s*d[ií]l", text_ctx, flags=re.IGNORECASE)
-                    if idx_match:
-                        series_index = idx_match.group(1).strip()
-                        break
-
-        isbn = ""
-        isbn_nodes = []
-        isbn_nodes.extend(soup.find_all(attrs={"itemprop": re.compile("isbn", re.IGNORECASE)}))
-        isbn_nodes.extend(soup.find_all("meta", attrs={"property": re.compile("isbn", re.IGNORECASE)}))
-        for label in soup.find_all(["dt", "th"], string=re.compile("ISBN", re.IGNORECASE)):
-            sib = label.find_next_sibling(["dd", "td"])
-            if sib:
-                isbn_nodes.append(sib)
-        if not isbn_nodes:
-            isbn_match = re.search(r"ISBN(?:\s*13)?[:\s]+([0-9\-\s]{10,17})", text_full, flags=re.IGNORECASE)
-            isbn = isbn_match.group(1) if isbn_match else ""
-        else:
-            for node in isbn_nodes:
-                cand = node.get("content", "") if hasattr(node, "get") else ""
-                if not cand:
-                    cand = node.get_text(" ", strip=True)
-                match = re.search(r"([0-9\-\s]{10,17})", cand)
-                if match:
-                    isbn = match.group(1)
-                    break
-        result = {}
-        if title:
-            result["title"] = title
-        if author:
-            result["authors"] = author
-        if series:
-            result["series"] = series
-        if series_index:
-            result["series index"] = series_index
-        if isbn:
-            result["isbn"] = isbn
-        return result
-    except (requests.RequestException, Exception):
-        return {}
-
-def _extract_from_candidate(candidate) -> Dict[str, str]:
-    title = ""
-    author = ""
-    year = ""
-    classes = candidate.get("class", []) if hasattr(candidate, "get") else []
-    if isinstance(classes, str):
-        classes = [classes]
-    if "new" in classes:
-        title_link = candidate.find("a", class_=re.compile("new"))
-        if title_link:
-            title = title_link.get_text(strip=True)
-        note = candidate.find(class_=re.compile("pozn"))
-        if note:
-            text_note = note.get_text(" ", strip=True)
-            match = re.search(r"(\d{4}),\s*(.+)", text_note)
-            if match:
-                year = match.group(1)
-                author = match.group(2).strip()
-            elif text_note:
-                author = text_note
-    if not title:
-        title_node = candidate.find(["h3", "h2", "h1"])
-        if title_node:
-            title = title_node.get_text(strip=True)
-    if not author:
-        author_selectors = [".autor", ".author", ".book-author", ".authors", ".book-info .autor", ".book-info .authors"]
-        for selector in author_selectors:
-            node = candidate.select_one(selector)
-            if node and node.get_text(strip=True):
-                author = node.get_text(strip=True)
-                break
-    if not author:
-        author_link = candidate.find("a", href=re.compile(r"/author/"))
-        if author_link:
-            author = author_link.get_text(strip=True)
-    result = {}
-    if title:
-        result["title"] = title
-    if author:
-        result["authors"] = author
-    if year:
-        result["year"] = year
-    return result
-
 def open_databazeknih(isbn: str, title: str) -> None:
     query = isbn if isbn.strip() else title
     q = urllib.parse.quote_plus(query)
@@ -726,12 +397,13 @@ class App(ctk.CTk if not TDNDD_AVAILABLE else TkinterDnD.Tk):
         super().__init__()
         self.title(f"{APP_TITLE} v{APP_VERSION}")
         self._set_app_id()
-        
+        self.scraper = DatabazeKnihScraper()
+
         if TDNDD_AVAILABLE:
             self.withdraw()
             self.update_idletasks()
             self.deiconify()
-        
+
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("dark-blue")
         self.geometry("1100x740")
@@ -759,7 +431,7 @@ class App(ctk.CTk if not TDNDD_AVAILABLE else TkinterDnD.Tk):
         self._check_dependencies()
         if TDNDD_AVAILABLE:
             self._setup_drag_drop()
-    
+
     def _set_app_id(self) -> None:
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_TITLE)
@@ -769,17 +441,17 @@ class App(ctk.CTk if not TDNDD_AVAILABLE else TkinterDnD.Tk):
     def _apply_base_theme(self) -> None:
         try:
             self.configure(fg_color=COLOR_BG)
-        except Exception:
+        except (ctk.CTkError, TypeError):
             try:
                 self.configure(bg=COLOR_BG)
-            except Exception:
+            except (ctk.CTkError, TypeError):
                 pass
-    
+
     def _build_ui(self) -> None:
         self._build_top_bar()
         self._build_middle_bar()
         self._build_body()
-    
+
     def _build_top_bar(self) -> None:
         top = ctk.CTkFrame(self, fg_color=COLOR_PANEL)
         top.pack(fill="x", padx=10, pady=10)
@@ -788,7 +460,7 @@ class App(ctk.CTk if not TDNDD_AVAILABLE else TkinterDnD.Tk):
         ctk.CTkLabel(top, text="Oddělovač scén:").pack(side="left", padx=(20, 5))
         ctk.CTkEntry(top, textvariable=self.scene_var, width=140).pack(side="left", padx=5)
         ctk.CTkCheckBox(top, text="Odstranit číslování stránek (@31, $31…)", variable=self.rm_artifacts_var).pack(side="left", padx=20)
-    
+
     def _build_middle_bar(self) -> None:
         mid = ctk.CTkFrame(self, fg_color=COLOR_PANEL)
         mid.pack(fill="x", padx=10, pady=(0, 10))
@@ -798,7 +470,7 @@ class App(ctk.CTk if not TDNDD_AVAILABLE else TkinterDnD.Tk):
         ctk.CTkLabel(mid, text="Těžké vlákna:").pack(side="left", padx=(20, 5))
         ctk.CTkEntry(mid, textvariable=self.heavy_threads_var, width=60).pack(side="left")
         ctk.CTkButton(mid, text="Spustit dávku (tato složka)", command=self.run_batch, fg_color=COLOR_ACCENT).pack(side="right", padx=10, pady=8)
-    
+
     def _build_body(self) -> None:
         body = ctk.CTkFrame(self, fg_color=COLOR_BG)
         body.pack(fill="both", expand=True, padx=10, pady=0)
@@ -819,7 +491,7 @@ class App(ctk.CTk if not TDNDD_AVAILABLE else TkinterDnD.Tk):
         ctk.CTkButton(btns, text="Přidat složku", command=self.add_folder, width=120).pack(side="left", padx=5)
         self._build_single_file_section(left)
         self._build_log_panel(body)
-    
+
     def _build_single_file_section(self, parent: ctk.CTkFrame) -> None:
         single = ctk.CTkFrame(parent, fg_color=COLOR_BLOCK)
         single.pack(fill="x", padx=10, pady=10)
@@ -833,7 +505,7 @@ class App(ctk.CTk if not TDNDD_AVAILABLE else TkinterDnD.Tk):
             ctk.CTkLabel(single, text=f"{label}:").grid(row=i, column=0, sticky="e", padx=5, pady=3)
             ctk.CTkEntry(single, textvariable=var, width=520).grid(row=i, column=1, columnspan=4, sticky="we", padx=5, pady=3)
         self._build_action_buttons(single)
-    
+
     def _build_action_buttons(self, parent: ctk.CTkFrame) -> None:
         act = ctk.CTkFrame(parent, fg_color=COLOR_BLOCK)
         act.grid(row=8, column=0, columnspan=7, sticky="we", pady=(8, 0))
@@ -866,7 +538,7 @@ class App(ctk.CTk if not TDNDD_AVAILABLE else TkinterDnD.Tk):
         self.progress_bar = ctk.CTkProgressBar(progress_frame, width=200)
         self.progress_bar.set(0)
         self.progress_bar.pack(side="right")
-    
+
     def _check_dependencies(self) -> None:
         missing_tools = []
         for cmd in ("ebook-convert", "ebook-meta", "fetch-ebook-metadata"):
@@ -889,7 +561,7 @@ class App(ctk.CTk if not TDNDD_AVAILABLE else TkinterDnD.Tk):
         if not SEND2TRASH_AVAILABLE:
             self._log("INFO: send2trash neni nainstalovany (soubory budou mazany misto do kose)")
         self._log("Pripraveno.")
-    
+
     def _setup_drag_drop(self) -> None:
         try:
             widgets = [self.drop_label, self]
@@ -900,7 +572,7 @@ class App(ctk.CTk if not TDNDD_AVAILABLE else TkinterDnD.Tk):
                 widget.dnd_bind('<<DropLeave>>', lambda e: self._toggle_drop_highlight(False))
             self._toggle_drop_highlight(False)
             self._log("OK: Drag & Drop zaregistrovan uspesne")
-        except Exception as e:
+        except (TypeError, AttributeError, RuntimeError) as e:
             self._log(f"VAROVANI: Chyba pri registraci Drag & Drop: {e}")
 
     def _on_drop(self, event) -> str:
@@ -913,9 +585,9 @@ class App(ctk.CTk if not TDNDD_AVAILABLE else TkinterDnD.Tk):
         color = COLOR_ACCENT if active else COLOR_INPUT
         try:
             self.drop_label.configure(fg_color=color)
-        except Exception:
+        except ctk.CTkError:
             pass
-    
+
     def _parse_drop_data(self, data: str) -> List[str]:
         if not data:
             return []
@@ -928,7 +600,7 @@ class App(ctk.CTk if not TDNDD_AVAILABLE else TkinterDnD.Tk):
             if token:
                 files.append(token)
         return files
-    
+
     def _handle_dropped_paths(self, paths: List[str]) -> None:
         if not paths:
             return
@@ -953,7 +625,7 @@ class App(ctk.CTk if not TDNDD_AVAILABLE else TkinterDnD.Tk):
         else:
             self._log(f"Načteno {len(all_files)} souborů.")
             self._log("Pro dávkovou konverzi přesuň složku nebo spusť 'Spustit dávku'.")
-    
+
     def _log(self, msg: str) -> None:
         def do_log():
             try:
@@ -986,7 +658,7 @@ class App(ctk.CTk if not TDNDD_AVAILABLE else TkinterDnD.Tk):
         done = self.progress_done_var.get() + 1
         total = self.progress_total_var.get()
         self._set_progress(done, total)
-    
+
     def add_file(self) -> None:
         paths = filedialog.askopenfilenames(title="Vyber soubory", filetypes=[("Knihy", "*.epub *.mobi *.azw3 *.pdf *.doc *.docx")])
         if not paths:
@@ -1002,7 +674,7 @@ class App(ctk.CTk if not TDNDD_AVAILABLE else TkinterDnD.Tk):
                 self.smart_metadata_pipeline()
         else:
             self._log(f"Vybráno {len(valid_paths)} souborů. Pro dávku spusť z aktuální složky.")
-    
+
     def add_folder(self) -> None:
         folder = filedialog.askdirectory(title="Vyber složku")
         if not folder:
@@ -1012,7 +684,7 @@ class App(ctk.CTk if not TDNDD_AVAILABLE else TkinterDnD.Tk):
             self._log("Ve složce nejsou podporované soubory.")
             return
         self._log(f"Nalezeno {len(files)} knih ve složce. Pro dávku spusť z této složky.")
-    
+
     def _autoload_metadata(self, path: Path) -> None:
         if not which("ebook-meta"):
             self._log("ebook-meta není v PATH.")
@@ -1021,7 +693,7 @@ class App(ctk.CTk if not TDNDD_AVAILABLE else TkinterDnD.Tk):
         md = self._merge_guess(md, path)
         self._fill_md_fields(md)
         self._log(f"Metadata načtena z: {path.name}")
-    
+
     def _fill_md_fields(self, md: Dict[str, str]) -> None:
         cleaned = _clean_metadata_fields(md)
         self.meta_title.set(cleaned.get("title", ""))
@@ -1060,14 +732,14 @@ class App(ctk.CTk if not TDNDD_AVAILABLE else TkinterDnD.Tk):
                 ordered.append(cand)
                 seen.add(cand)
         return ordered
-    
+
     def load_metadata_from_file(self) -> None:
         path = Path(self.single_path_var.get())
         if not path.exists():
             self._log("Soubor neexistuje.")
             return
         self._autoload_metadata(path)
-    
+
     def save_metadata_to_file(self) -> None:
         path = Path(self.single_path_var.get())
         if not path.exists():
@@ -1093,7 +765,7 @@ class App(ctk.CTk if not TDNDD_AVAILABLE else TkinterDnD.Tk):
         self._log(f"Hledam metadata pro ISBN: {isbn} (DatabazeKnih)…")
         md: Dict[str, str] = {}
         if WEBLIBS_AVAILABLE:
-            md = fetch_from_databazeknih_by_isbn(isbn)
+            md = self.scraper.fetch_by_isbn(isbn)
             if md:
                 self._log(f"+ DatabazeKnih nalezl: {list(md.keys())}")
             else:
@@ -1177,72 +849,72 @@ class App(ctk.CTk if not TDNDD_AVAILABLE else TkinterDnD.Tk):
         done.wait()
         return chosen if chosen else None
 
+    def _get_merged_metadata(self, path: Path) -> Dict[str, str]:
+        base_md = read_metadata(path) if which("ebook-meta") else {}
+        base_md = self._merge_guess(base_md, path)
+        base_md = _clean_metadata_fields(base_md)
+
+        isbn = (base_md.get("isbn") or "").strip()
+        fetched: Dict[str, str] = {}
+        if isbn:
+            self._log(f"Hledám ISBN {isbn}…")
+            fetched = self.scraper.fetch_by_isbn(isbn) if WEBLIBS_AVAILABLE else {}
+
+        if not fetched:
+            title_candidates = self._build_title_candidates(path, base_md)
+            for title in title_candidates:
+                self._log(f"Hledám název: {title}")
+                candidates = self.scraper.fetch_candidates_by_title(title, limit=5)
+                if candidates:
+                    choice = self._choose_databazeknih_candidate_safe(candidates) or candidates[0]
+                    detail_url = choice.get("detail_url")
+                    if detail_url:
+                        fetched = self.scraper.fetch_detail(detail_url)
+                    if not fetched:
+                        fetched = {k: v for k, v in choice.items() if k != "detail_url"}
+                    if fetched:
+                        break
+
+        merged = base_md.copy()
+        merged.update({k: v for k, v in _clean_metadata_fields(fetched).items() if v})
+        merged = _backfill_series_info(merged, _clean_metadata_fields(fetched))
+
+        if not merged.get("language"):
+            merged["language"] = "cs"
+        if not merged.get("tags"):
+            merged["tags"] = self.meta_tags.get()
+        if isbn and not merged.get("isbn"):
+            merged["isbn"] = isbn
+
+        return _clean_metadata_fields(merged)
+
     def smart_metadata_pipeline(self) -> None:
-        path = Path(self.single_path_var.get())
-        if not path.exists():
+        path_str = self.single_path_var.get()
+        if not path_str or not Path(path_str).exists():
             self._log("Soubor neexistuje.")
             return
 
         def job() -> None:
-            base_md: Dict[str, str] = read_metadata(path) if which("ebook-meta") else {}
-            base_md = self._merge_guess(base_md, path)
-            base_md = _clean_metadata_fields(base_md)
-            candidates = self._build_title_candidates(path, base_md)
-            isbn = (base_md.get("isbn") or "").strip()
-            fetched: Dict[str, str] = {}
-            if isbn:
-                self._log(f"Hledám ISBN {isbn}…")
-                primary = fetch_from_databazeknih_by_isbn(isbn) if WEBLIBS_AVAILABLE else {}
-                fetched = _clean_metadata_fields(primary or {})
-            if not fetched:
-                for title_option in candidates:
-                    if not title_option:
-                        continue
-                    self._log(f"Hledám název: {title_option}")
-                    if WEBLIBS_AVAILABLE:
-                        candidates_md = fetch_databazeknih_candidates_by_title(title_option, limit=5)
-                        if candidates_md:
-                            choice_md = self._choose_databazeknih_candidate_safe(candidates_md) or candidates_md[0]
-                            detail_url = choice_md.get("detail_url")
-                            if detail_url:
-                                details = _fetch_databazeknih_detail(detail_url)
-                                if details:
-                                    fetched.update(details)
-                            if not fetched:
-                                fetched.update({k: v for k, v in choice_md.items() if k != "detail_url"})
-                    if fetched:
-                        break
-            merged = base_md.copy()
-            fetched_clean = _clean_metadata_fields(fetched)
-            for key, val in fetched_clean.items():
-                if val:
-                    merged[key] = val
-            merged = _backfill_series_info(merged, fetched_clean)
-            if not merged.get("language"):
-                merged["language"] = "cs"
-            if not merged.get("tags"):
-                merged["tags"] = self.meta_tags.get()
-            if isbn and not merged.get("isbn"):
-                merged["isbn"] = isbn
-            merged = _clean_metadata_fields(merged)
+            path = Path(path_str)
+            merged = self._get_merged_metadata(path)
             saved = write_metadata(path, merged) if merged else False
 
             def apply_results() -> None:
-                if merged:
-                    self._fill_md_fields(merged)
-                if merged:
-                    if saved:
-                        self._log("Metadata automaticky doplněna a uložena.")
-                    else:
-                        self._log("Metadata doplněna, zápis se nezdařil (viz _error.txt).")
-                    self.rename_by_metadata(merged)
-                else:
+                if not merged:
                     self._log("Nic k doplnění, zůstal původní obsah.")
+                    return
+
+                self._fill_md_fields(merged)
+                if saved:
+                    self._log("Metadata automaticky doplněna a uložena.")
+                else:
+                    self._log("Metadata doplněna, zápis se nezdařil (viz _error.txt).")
+                self.rename_by_metadata(merged)
 
             self.after(0, apply_results)
 
         threading.Thread(target=job, daemon=True).start()
-    
+
     def rename_by_metadata(self, md_override: Optional[Dict[str, str]] = None) -> None:
         def do_rename() -> None:
             path = Path(self.single_path_var.get())
@@ -1275,10 +947,10 @@ class App(ctk.CTk if not TDNDD_AVAILABLE else TkinterDnD.Tk):
             do_rename()
         else:
             self.after(0, do_rename)
-    
+
     def _open_databazeknih(self) -> None:
         open_databazeknih(self.meta_isbn.get(), self.meta_title.get())
-    
+
     def convert_single(self) -> None:
         path = Path(self.single_path_var.get())
         if not path.exists() or not is_supported(path):
@@ -1299,7 +971,7 @@ class App(ctk.CTk if not TDNDD_AVAILABLE else TkinterDnD.Tk):
                 self._log(f"CHYBA: {path.name} – {msg}")
             self._set_progress(1, 1)
         threading.Thread(target=job, daemon=True).start()
-    
+
     def run_batch(self) -> None:
         root = Path(os.getcwd())
         files = list(find_books(root))
